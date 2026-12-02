@@ -10,16 +10,19 @@ const FIL = 2;
 
 const MAX_LEN = 80;
 const MAX_CLUES = 45;
-const fwd = new Uint8Array((MAX_CLUES + 1) * (MAX_LEN + 1));
-const bwd = new Uint8Array((MAX_CLUES + 1) * (MAX_LEN + 1));
+const fwd = new Float64Array((MAX_CLUES + 1) * (MAX_LEN + 1));
+const bwd = new Float64Array((MAX_CLUES + 1) * (MAX_LEN + 1));
 const prefEmp = new Int32Array(MAX_LEN + 1);
 const prefFil = new Int32Array(MAX_LEN + 1);
 const fillDiff = new Int32Array(MAX_LEN + 2);
 const canEmp = new Uint8Array(MAX_LEN);
+const empCnt = new Float64Array(MAX_LEN);
+const lineProb = new Float64Array(MAX_LEN);
 const lineBuf = new Uint8Array(MAX_LEN);
 const outLine = new Uint8Array(MAX_LEN);
 
 let workCount = 0;
+let lastLineTotal = 1.0;
 
 function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
   workCount++;
@@ -38,6 +41,7 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
     if (prefFil[len]! > 0) return -1;
     let changed = 0;
     for (let i = 0; i < len; i++) {
+      lineProb[i] = 0;
       if (line[i] === UNK) {
         outLine[i] = EMP;
         changed++;
@@ -45,78 +49,88 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
         outLine[i] = line[i]!;
       }
     }
+    lastLineTotal = 1.0;
     return changed;
   }
 
-  // Forward DP
+  // Forward counting DP
   for (let i = 0; i <= len; i++) {
-    fwd[i] = prefFil[i] === 0 ? 1 : 0;
+    fwd[i] = prefFil[i] === 0 ? 1.0 : 0.0;
   }
   for (let j = 1; j <= k; j++) {
     const blen = clues[j - 1]!;
     const rowOff = j * stride;
     const prevOff = (j - 1) * stride;
-    fwd[rowOff] = 0;
+    fwd[rowOff] = 0.0;
     for (let i = 1; i <= len; i++) {
-      let ok = 0;
-      if (line[i - 1] !== FIL && fwd[rowOff + i - 1]) {
-        ok = 1;
-      } else if (i >= blen) {
+      let ways = 0.0;
+      if (line[i - 1] !== FIL) ways += fwd[rowOff + i - 1]!;
+      if (i >= blen) {
         const p = i - blen;
         if (prefEmp[i] === prefEmp[p]) {
           if (p === 0) {
-            if (j === 1) ok = 1;
-          } else if (line[p - 1] !== FIL && fwd[prevOff + p - 1]) {
-            ok = 1;
+            if (j === 1) ways += 1.0;
+          } else if (line[p - 1] !== FIL) {
+            ways += fwd[prevOff + p - 1]!;
           }
         }
       }
-      fwd[rowOff + i] = ok;
+      fwd[rowOff + i] = ways;
     }
   }
 
-  if (!fwd[k * stride + len]) return -1;
+  const total = fwd[k * stride + len]!;
+  if (total === 0.0) return -1;
+  lastLineTotal = total;
 
-  // Backward DP
+  // Backward counting DP
   const kOff = k * stride;
   for (let i = 0; i <= len; i++) {
-    bwd[kOff + i] = prefFil[len] === prefFil[i] ? 1 : 0;
+    bwd[kOff + i] = prefFil[len] === prefFil[i] ? 1.0 : 0.0;
   }
   for (let j = k - 1; j >= 0; j--) {
     const blen = clues[j]!;
     const rowOff = j * stride;
     const nextOff = (j + 1) * stride;
-    bwd[rowOff + len] = 0;
+    bwd[rowOff + len] = 0.0;
     for (let i = len - 1; i >= 0; i--) {
-      let ok = 0;
-      if (line[i] !== FIL && bwd[rowOff + i + 1]) {
-        ok = 1;
-      } else if (i + blen <= len) {
+      let ways = 0.0;
+      if (line[i] !== FIL) ways += bwd[rowOff + i + 1]!;
+      if (i + blen <= len) {
         const end = i + blen;
         if (prefEmp[end] === prefEmp[i]) {
           if (end === len) {
-            if (j === k - 1) ok = 1;
-          } else if (line[end] !== FIL && bwd[nextOff + end + 1]) {
-            ok = 1;
+            if (j === k - 1) ways += 1.0;
+          } else if (line[end] !== FIL) {
+            ways += bwd[nextOff + end + 1]!;
           }
         }
       }
-      bwd[rowOff + i] = ok;
+      bwd[rowOff + i] = ways;
     }
   }
 
   for (let i = 0; i <= len; i++) fillDiff[i] = 0;
-  for (let i = 0; i < len; i++) canEmp[i] = 0;
+  for (let i = 0; i < len; i++) {
+    canEmp[i] = 0;
+    empCnt[i] = 0.0;
+  }
 
+  // Empty transitions + exact count of completions where cell i is EMPTY
   for (let j = 0; j <= k; j++) {
     const off = j * stride;
     for (let i = 0; i < len; i++) {
-      if (line[i] !== FIL && fwd[off + i] && bwd[off + i + 1]) {
-        canEmp[i] = 1;
+      if (line[i] !== FIL) {
+        const w = fwd[off + i]! * bwd[off + i + 1]!;
+        if (w > 0.0) {
+          canEmp[i] = 1;
+          empCnt[i]! += w;
+        }
       }
     }
   }
 
+  // Block placements: exact reachability for FILLED + separator EMPTY count
   for (let j = 0; j < k; j++) {
     const blen = clues[j]!;
     const prevOff = j * stride;
@@ -124,17 +138,28 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
     for (let p = 0; p + blen <= len; p++) {
       const end = p + blen;
       if (prefEmp[end] !== prefEmp[p]) continue;
-      const leftOk = p === 0 ? j === 0 : line[p - 1] !== FIL && fwd[prevOff + p - 1] === 1;
-      if (!leftOk) continue;
-      const rightOk = end === len ? j === k - 1 : line[end] !== FIL && bwd[nextOff + end + 1] === 1;
-      if (!rightOk) continue;
+      const lw = p === 0 ? (j === 0 ? 1.0 : 0.0) : (line[p - 1] !== FIL ? fwd[prevOff + p - 1]! : 0.0);
+      if (lw === 0.0) continue;
+      const rw = end === len ? (j === k - 1 ? 1.0 : 0.0) : (line[end] !== FIL ? bwd[nextOff + end + 1]! : 0.0);
+      if (rw === 0.0) continue;
       fillDiff[p]!++;
       fillDiff[end]!--;
-      if (p > 0) canEmp[p - 1] = 1;
-      if (end < len) canEmp[end] = 1;
+      const bw = lw * rw;
+      if (p > 0) {
+        canEmp[p - 1] = 1;
+        empCnt[p - 1]! += bw;
+      }
+      if (end < len) {
+        canEmp[end] = 1;
+        // Note: separator after block j is counted once via p>0 of block j+1 or empty transitions,
+        // wait: if end < len and next block starts at end+1, empCnt[end] is counted in block j+1's p-1!
+        // To avoid double-counting, don't add to empCnt[end] unless j === k-1 (where no next block exists)
+        if (j === k - 1) empCnt[end]! += bw;
+      }
     }
   }
 
+  const invTotal = 1.0 / total;
   let acc = 0;
   let changed = 0;
   for (let i = 0; i < len; i++) {
@@ -142,11 +167,27 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
     const cf = acc > 0 ? 1 : 0;
     const ce = canEmp[i]!;
     if (!cf && !ce) return -1;
-    const nv = cf && !ce ? FIL : !cf && ce ? EMP : UNK;
-    if (line[i] === UNK && nv !== UNK) {
-      outLine[i] = nv;
-      changed++;
+    if (cf && !ce) {
+      lineProb[i] = 1.0;
+      if (line[i] === UNK) {
+        outLine[i] = FIL;
+        changed++;
+      } else {
+        outLine[i] = line[i]!;
+      }
+    } else if (!cf && ce) {
+      lineProb[i] = 0.0;
+      if (line[i] === UNK) {
+        outLine[i] = EMP;
+        changed++;
+      } else {
+        outLine[i] = line[i]!;
+      }
     } else {
+      let pe = empCnt[i]! * invTotal;
+      if (pe < 0.001) pe = 0.001;
+      else if (pe > 0.999) pe = 0.999;
+      lineProb[i] = 1.0 - pe;
       outLine[i] = line[i]!;
     }
   }
@@ -158,8 +199,6 @@ interface Puzzle {
   h: number;
   rows: Int32Array[];
   cols: Int32Array[];
-  rowSum: Int32Array;
-  colSum: Int32Array;
 }
 
 function parsePuzzle(text: string): Puzzle {
@@ -172,19 +211,7 @@ function parsePuzzle(text: string): Puzzle {
   };
   const rows = lines.slice(1, 1 + h).map(parseClue);
   const cols = lines.slice(1 + h, 1 + h + w).map(parseClue);
-  const rowSum = new Int32Array(h);
-  const colSum = new Int32Array(w);
-  for (let r = 0; r < h; r++) {
-    let s = 0;
-    for (let i = 0; i < rows[r]!.length; i++) s += rows[r]![i]!;
-    rowSum[r] = s;
-  }
-  for (let c = 0; c < w; c++) {
-    let s = 0;
-    for (let i = 0; i < cols[c]!.length; i++) s += cols[c]![i]!;
-    colSum[c] = s;
-  }
-  return { w, h, rows, cols, rowSum, colSum };
+  return { w, h, rows, cols };
 }
 
 function luby(i: number): number {
@@ -195,18 +222,20 @@ function luby(i: number): number {
 }
 
 function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
-  const { w, h, rows, cols, rowSum, colSum } = pz;
+  const { w, h, rows, cols } = pz;
   const n = w * h;
   const grid = new Uint8Array(n);
   const rowUnk = new Int32Array(h).fill(w);
   const colUnk = new Int32Array(w).fill(h);
-  const rowFil = new Int32Array(h);
-  const colFil = new Int32Array(w);
+  const rowProb = new Float64Array(n).fill(0.5);
+  const colProb = new Float64Array(n).fill(0.5);
+  const lineLogT = new Float64Array(h + w).fill(50.0);
+  const lineWeight = new Float64Array(h + w).fill(1.0);
+
   const trail = new Int32Array(n + 4);
   let trailTop = 0;
   let remUnk = n;
 
-  const lineWeight = new Float64Array(h + w).fill(1.0);
   const inQ = new Uint8Array(h + w);
   const q = new Int32Array(h + w + 4);
   const cap = q.length;
@@ -217,10 +246,6 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
     grid[idx] = val;
     rowUnk[r]!--;
     colUnk[c]!--;
-    if (val === FIL) {
-      rowFil[r]!++;
-      colFil[c]!++;
-    }
     remUnk--;
     trail[trailTop++] = idx;
   }
@@ -228,21 +253,16 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
   function undo(mark: number): void {
     while (trailTop > mark) {
       const idx = trail[--trailTop]!;
-      const val = grid[idx]!;
       const r = (idx / w) | 0;
       const c = idx - r * w;
       grid[idx] = UNK;
       rowUnk[r]!++;
       colUnk[c]!++;
-      if (val === FIL) {
-        rowFil[r]!--;
-        colFil[c]!--;
-      }
       remUnk++;
     }
   }
 
-  function propagate(initLines: number[] | null): boolean {
+  function propagate(initLines: number[] | null, updateProbs: boolean): boolean {
     let head = 0;
     let tail = 0;
     inQ.fill(0);
@@ -266,18 +286,17 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
     }
 
     while (head !== tail) {
-      // Pick queued line with smallest unknown count (MRV propagation)
       let bestPos = head;
-      let bestU = 9999;
+      let bestMetric = 1e18;
       let p = head;
       let steps = 0;
-      while (p !== tail && steps < 12) {
+      while (p !== tail && steps < 16) {
         const lid = q[p]!;
-        const u = lid < h ? rowUnk[lid]! : colUnk[lid - h]!;
-        if (u < bestU) {
-          bestU = u;
+        const m = lineLogT[lid]!;
+        if (m < bestMetric) {
+          bestMetric = m;
           bestPos = p;
-          if (u <= 2) break;
+          if (m <= 1.0) break;
         }
         p = (p + 1) % cap;
         steps++;
@@ -295,6 +314,10 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
         if (res < 0) {
           lineWeight[id]! += 1.0;
           return false;
+        }
+        if (updateProbs) {
+          lineLogT[id] = Math.log(lastLineTotal);
+          for (let c = 0; c < w; c++) rowProb[base + c] = lineProb[c]!;
         }
         if (res > 0) {
           for (let c = 0; c < w; c++) {
@@ -318,6 +341,10 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
           lineWeight[id]! += 1.0;
           return false;
         }
+        if (updateProbs) {
+          lineLogT[id] = Math.log(lastLineTotal);
+          for (let r = 0; r < h; r++) colProb[r * w + c] = lineProb[r]!;
+        }
         if (res > 0) {
           for (let r = 0; r < h; r++) {
             const idx = r * w + c;
@@ -337,74 +364,55 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
   }
 
   workCount = 0;
-  if (!propagate(null)) return grid;
+  if (!propagate(null, true)) return grid;
   if (remUnk === 0) return grid;
 
   let bestGrid = grid.slice();
   let bestUnk = remUnk;
-  const rootMark = trailTop;
 
-  // Quick root probing: peel off forced cells without wasting time on multi-solution regions
+  // Phase 2: Smart Root Probing (test unlikely value first on most confident cells!)
   {
-    let stale = 0;
-    while (remUnk > 0 && workCount < maxWork * 0.25 && stale < 25) {
+    const tried = new Uint8Array(n);
+    let probes = 0;
+    while (remUnk > 0 && workCount < maxWork * 0.3 && probes < 80) {
       let bestIdx = -1;
-      let bestPrio = -1e9;
-      for (let r = 0; r < h; r++) {
-        if (rowUnk[r] === 0) continue;
-        const base = r * w;
-        const ru = rowUnk[r]!;
-        for (let c = 0; c < w; c++) {
-          const idx = base + c;
-          if (grid[idx] !== UNK) continue;
-          const cu = colUnk[c]!;
-          let adj = 0;
-          if (r > 0 && grid[idx - w] !== UNK) adj++;
-          if (r + 1 < h && grid[idx + w] !== UNK) adj++;
-          if (c > 0 && grid[idx - 1] !== UNK) adj++;
-          if (c + 1 < w && grid[idx + 1] !== UNK) adj++;
-          const pr = (lineWeight[r]! + lineWeight[h + c]!) * 200 + adj * 40 - Math.min(ru, cu) * 8 - (ru + cu);
-          if (pr > bestPrio) {
-            bestPrio = pr;
-            bestIdx = idx;
-          }
+      let bestScore = -1e18;
+      let bestUnlikely = FIL;
+      for (let i = 0; i < n; i++) {
+        if (grid[i] !== UNK || tried[i]) continue;
+        const r = (i / w) | 0;
+        const c = i - r * w;
+        const pr = rowProb[i]!;
+        const pc = colProb[i]!;
+        const pf = pr * pc;
+        const pe = (1.0 - pr) * (1.0 - pc);
+        const p = pf / (pf + pe);
+        const conf = p >= 0.5 ? p : 1.0 - p;
+        const sc = conf * 100.0 - Math.min(lineLogT[r]!, lineLogT[h + c]!) * 2.0;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestIdx = i;
+          bestUnlikely = p >= 0.5 ? EMP : FIL;
         }
       }
       if (bestIdx < 0) break;
+      tried[bestIdx] = 1;
+      probes++;
       const r = (bestIdx / w) | 0;
       const c = bestIdx - r * w;
-
-      const m1 = trailTop;
-      assign(bestIdx, FIL);
-      const okF = propagate([r, h + c]);
-      if (okF && remUnk === 0) return grid;
-      undo(m1);
-
-      if (!okF) {
-        assign(bestIdx, EMP);
-        if (!propagate([r, h + c])) return bestGrid;
+      const m = trailTop;
+      assign(bestIdx, bestUnlikely);
+      const ok = propagate([r, h + c], false);
+      if (ok && remUnk === 0) return grid;
+      undo(m);
+      if (!ok) {
+        const forced = bestUnlikely === FIL ? EMP : FIL;
+        assign(bestIdx, forced);
+        if (!propagate([r, h + c], true)) return bestGrid;
         if (remUnk === 0) return grid;
-        stale = 0;
-        continue;
+        tried.fill(0);
+        probes = 0;
       }
-
-      const m2 = trailTop;
-      assign(bestIdx, EMP);
-      const okE = propagate([r, h + c]);
-      if (okE && remUnk === 0) return grid;
-      undo(m2);
-
-      if (!okE) {
-        assign(bestIdx, FIL);
-        if (!propagate([r, h + c])) return bestGrid;
-        if (remUnk === 0) return grid;
-        stale = 0;
-        continue;
-      }
-
-      stale++;
-      // Slightly demote this cell's lines? No, just break if probing isn't yielding contradictions
-      break;
     }
   }
 
@@ -413,33 +421,38 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
     bestGrid = grid.slice();
   }
 
-  // Pick variable using dom/wdeg + frontier adjacency
-  function pickCell(): number {
+  // Phase 3: Exact-Posterior + dom/wdeg Backtracking with Luby Restarts
+  function pickCell(): [number, number] {
     let bestIdx = -1;
     let bestScore = -1e18;
+    let bestVal = FIL;
     for (let r = 0; r < h; r++) {
       const ru = rowUnk[r]!;
       if (ru === 0) continue;
       const rw = lineWeight[r]!;
+      const rlt = lineLogT[r]!;
       const base = r * w;
       for (let c = 0; c < w; c++) {
         const idx = base + c;
         if (grid[idx] !== UNK) continue;
         const cu = colUnk[c]!;
         const cw = lineWeight[h + c]!;
-        let adj = 0;
-        if (r > 0 && grid[idx - w] !== UNK) adj++;
-        if (r + 1 < h && grid[idx + w] !== UNK) adj++;
-        if (c > 0 && grid[idx - 1] !== UNK) adj++;
-        if (c + 1 < w && grid[idx + 1] !== UNK) adj++;
-        const score = (rw / ru + cw / cu) * 100 + adj * 4 - Math.min(ru, cu) * 0.5;
+        const clt = lineLogT[h + c]!;
+        const pr = rowProb[idx]!;
+        const pc = colProb[idx]!;
+        const pf = pr * pc;
+        const pe = (1.0 - pr) * (1.0 - pc);
+        const p = pf / (pf + pe);
+        const conf = p >= 0.5 ? p : 1.0 - p;
+        const score = conf * 50.0 + (rw / ru + cw / cu) * 20.0 - Math.min(rlt, clt) * 1.5;
         if (score > bestScore) {
           bestScore = score;
           bestIdx = idx;
+          bestVal = p >= 0.5 ? FIL : EMP;
         }
       }
     }
-    return bestIdx;
+    return [bestIdx, bestVal];
   }
 
   let conflicts = 0;
@@ -453,22 +466,17 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
     if (remUnk === 0) return true;
     if (workCount >= maxWork || conflicts >= conflictLimit) return false;
 
-    const idx = pickCell();
+    const [idx, prefVal] = pickCell();
     if (idx < 0) return false;
     const r = (idx / w) | 0;
     const c = idx - r * w;
 
-    // Value ordering: prefer FIL if remaining fill density >= 0.5
-    const rRemF = rowSum[r]! - rowFil[r]!;
-    const cRemF = colSum[c]! - colFil[c]!;
-    const dens = rRemF / rowUnk[r]! + cRemF / colUnk[c]!;
-    let v1 = dens >= 1.0 ? FIL : EMP;
-    if (phaseFlip) v1 = v1 === FIL ? EMP : FIL;
+    const v1 = phaseFlip ? (prefVal === FIL ? EMP : FIL) : prefVal;
     const v2 = v1 === FIL ? EMP : FIL;
 
     const mark1 = trailTop;
     assign(idx, v1);
-    if (propagate([r, h + c])) {
+    if (propagate([r, h + c], true)) {
       if (dfs(phaseFlip)) return true;
     } else {
       conflicts++;
@@ -479,7 +487,7 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
 
     const mark2 = trailTop;
     assign(idx, v2);
-    if (propagate([r, h + c])) {
+    if (propagate([r, h + c], true)) {
       if (dfs(phaseFlip)) return true;
     } else {
       conflicts++;
@@ -489,16 +497,16 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
     return false;
   }
 
-  // Luby restart loop
   let restartIdx = 1;
   const searchRoot = trailTop;
   while (workCount < maxWork && remUnk > 0) {
     conflicts = 0;
     conflictLimit = luby(restartIdx) * 32;
-    const flip = restartIdx % 4 === 0 ? 1 : 0;
+    const flip = restartIdx % 5 === 0 ? 1 : 0;
     if (dfs(flip)) return grid;
     undo(searchRoot);
-    // Gentle weight decay every few restarts
+    // Restore root probabilities
+    propagate(null, true);
     if (restartIdx % 4 === 0) {
       for (let i = 0; i < h + w; i++) lineWeight[i] = 1.0 + (lineWeight[i]! - 1.0) * 0.85;
     }
