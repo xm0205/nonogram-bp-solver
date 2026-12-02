@@ -577,8 +577,8 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
         bestRem = rem;
         bestGrid = grid.slice();
       }
-      // Once down to <= 160 unknowns, finish cleanly with exact DFS!
-      if (rem <= 160) {
+      // Once down to <= 45 unknowns, finish cleanly with exact DFS!
+      if (rem <= 45) {
         if (finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
         ok = false;
         break;
@@ -620,7 +620,7 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
         }
       }
       if (!ok || rem === 0) break;
-      if (rem <= 160) {
+      if (rem <= 45) {
         if (finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
         ok = false;
         break;
@@ -631,10 +631,12 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
       }
     }
     if (ok && rem === 0) return grid;
-    // If we got close (rem <= 260) before failing, undo 2 rounds and try DFS!
-    if (roundMarks.length >= 3) {
-      undo(roundMarks[roundMarks.length - 3]!);
-      if (rem <= 260 && finishDFS(msgR2C, msgC2R, hardWork + 35000)) return grid;
+    // If we got close before failing, undo a few rounds and try DFS!
+    for (const back of [2, 5]) {
+      if (roundMarks.length > back) {
+        undo(roundMarks[roundMarks.length - 1 - back]!);
+        if (rem <= 120 && finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
+      }
     }
   }
 
