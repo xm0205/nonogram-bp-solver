@@ -637,30 +637,35 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
   const rootMark = trailTop;
 
   const schedules = [
-    { damp: 0.65, initIt: 18, stepIt: 3, batchFrac: 0.015 },
-    { damp: 0.50, initIt: 14, stepIt: 2, batchFrac: 0.005 },
-    { damp: 0.78, initIt: 22, stepIt: 4, batchFrac: 0.01 },
-    { damp: 0.40, initIt: 12, stepIt: 2, batchFrac: 0.008 },
+    { damp: 0.65, initIt: 18, stepIt: 3, batchFrac: 0.015, thresh: 0.98, seed: 0 },
+    { damp: 0.55, initIt: 22, stepIt: 3, batchFrac: 0.008, thresh: 0.992, seed: 1 },
+    { damp: 0.75, initIt: 24, stepIt: 4, batchFrac: 0.01, thresh: 0.985, seed: 2 },
+    { damp: 0.48, initIt: 16, stepIt: 2, batchFrac: 0.006, thresh: 0.995, seed: 3 },
+    { damp: 0.68, initIt: 20, stepIt: 3, batchFrac: 0.012, thresh: 0.99, seed: 4 },
   ];
 
-  const maxBpWork = 100000;
+  const maxBpWork = 95000;
 
   for (let si = 0; si < schedules.length && bpWork < maxBpWork; si++) {
     undo(rootMark);
-    const { damp, initIt, stepIt, batchFrac } = schedules[si]!;
+    const { damp, initIt, stepIt, batchFrac, thresh, seed } = schedules[si]!;
     const msgR2C = new Float64Array(n).fill(0.5);
     const msgC2R = new Float64Array(n).fill(0.5);
     if (!runBP(msgR2C, msgC2R, initIt, damp)) continue;
     if (rem === 0) return grid;
 
     let ok = true;
-    const roundMarks: number[] = [trailTop];
-    for (let round = 0; round < 350 && rem > 0 && bpWork < maxBpWork; round++) {
+    let triedMidDFS = false;
+    for (let round = 0; round < 400 && rem > 0 && bpWork < maxBpWork; round++) {
       if (rem < bestRem) {
         bestRem = rem;
         bestGrid = grid.slice();
       }
-      if (rem <= 280) {
+      if (rem <= 260 && !triedMidDFS) {
+        triedMidDFS = true;
+        if (finishLubyDFS(msgR2C, msgC2R, 35000)) return grid;
+      }
+      if (rem <= 60) {
         if (finishLubyDFS(msgR2C, msgC2R, 45000)) return grid;
         ok = false;
         break;
@@ -678,11 +683,25 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
         cands.push({ i, conf, val: p >= 0.5 ? FIL : EMP });
       }
       cands.sort((x, y) => y.conf - x.conf || x.i - y.i);
-      const targetFixes = Math.max(1, Math.min(cands.length, Math.floor(rem * batchFrac)));
-      roundMarks.push(trailTop);
+      // Only batch-fix high-confidence cells (>= thresh); if uncertain, fix just 1 cell (with deterministic seed tie-pick on retries)
+      let targetFixes = 1;
+      if (cands.length > 0 && cands[0]!.conf >= thresh) {
+        targetFixes = Math.max(1, Math.min(cands.length, Math.floor(rem * batchFrac)));
+      } else if (seed > 0 && cands.length > 1) {
+        // Pick from top-4 uncertain candidates deterministically by seed to explore a distinct branch!
+        const pick = (seed + round) % Math.min(4, cands.length);
+        const tmp = cands[0]!;
+        cands[0] = cands[pick]!;
+        cands[pick] = tmp;
+        if (seed >= 3 && round === 0) {
+          cands[0]!.val = cands[0]!.val === FIL ? EMP : FIL;
+        }
+      }
+
       let fixed = 0;
       for (let j = 0; j < cands.length && fixed < targetFixes && rem > 0; j++) {
-        const { i, val } = cands[j]!;
+        const { i, conf, val } = cands[j]!;
+        if (j > 0 && conf < thresh) break;
         if (grid[i] !== UNK) continue;
         const r = (i / w) | 0;
         const c = i - r * w;
@@ -702,11 +721,6 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
         }
       }
       if (!ok || rem === 0) break;
-      if (rem <= 280) {
-        if (finishLubyDFS(msgR2C, msgC2R, 45000)) return grid;
-        ok = false;
-        break;
-      }
       if (!runBP(msgR2C, msgC2R, stepIt, damp)) {
         ok = false;
         break;
