@@ -4,7 +4,6 @@ import { join } from 'node:path';
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Cell states: 0 = unknown, 1 = empty (.), 2 = filled (#)
 const UNK = 0;
 const EMP = 1;
 const FIL = 2;
@@ -49,7 +48,7 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
     return changed;
   }
 
-  // Forward DP: fwd[j * stride + i] = can first j clues fit in prefix [0..i-1]
+  // Forward DP
   for (let i = 0; i <= len; i++) {
     fwd[i] = prefFil[i] === 0 ? 1 : 0;
   }
@@ -78,7 +77,7 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
 
   if (!fwd[k * stride + len]) return -1;
 
-  // Backward DP: bwd[j * stride + i] = can clues [j..k-1] fit in suffix [i..len-1]
+  // Backward DP
   const kOff = k * stride;
   for (let i = 0; i <= len; i++) {
     bwd[kOff + i] = prefFil[len] === prefFil[i] ? 1 : 0;
@@ -106,11 +105,9 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
     }
   }
 
-  // Deduce possible FILLED and EMPTY for every cell
   for (let i = 0; i <= len; i++) fillDiff[i] = 0;
   for (let i = 0; i < len; i++) canEmp[i] = 0;
 
-  // Empty transitions: cell i is empty between clue j-1 and clue j
   for (let j = 0; j <= k; j++) {
     const off = j * stride;
     for (let i = 0; i < len; i++) {
@@ -120,7 +117,6 @@ function solveLine(line: Uint8Array, len: number, clues: Int32Array): number {
     }
   }
 
-  // Block placements: clue j placed at [p .. p + blen - 1]
   for (let j = 0; j < k; j++) {
     const blen = clues[j]!;
     const prevOff = j * stride;
@@ -162,6 +158,8 @@ interface Puzzle {
   h: number;
   rows: Int32Array[];
   cols: Int32Array[];
+  rowSum: Int32Array;
+  colSum: Int32Array;
 }
 
 function parsePuzzle(text: string): Puzzle {
@@ -174,28 +172,79 @@ function parsePuzzle(text: string): Puzzle {
   };
   const rows = lines.slice(1, 1 + h).map(parseClue);
   const cols = lines.slice(1 + h, 1 + h + w).map(parseClue);
-  return { w, h, rows, cols };
+  const rowSum = new Int32Array(h);
+  const colSum = new Int32Array(w);
+  for (let r = 0; r < h; r++) {
+    let s = 0;
+    for (let i = 0; i < rows[r]!.length; i++) s += rows[r]![i]!;
+    rowSum[r] = s;
+  }
+  for (let c = 0; c < w; c++) {
+    let s = 0;
+    for (let i = 0; i < cols[c]!.length; i++) s += cols[c]![i]!;
+    colSum[c] = s;
+  }
+  return { w, h, rows, cols, rowSum, colSum };
+}
+
+function luby(i: number): number {
+  let k = 1;
+  while ((1 << k) - 1 < i) k++;
+  if (i === (1 << k) - 1) return 1 << (k - 1);
+  return luby(i - (1 << (k - 1)) + 1);
 }
 
 function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
-  const { w, h, rows, cols } = pz;
+  const { w, h, rows, cols, rowSum, colSum } = pz;
   const n = w * h;
   const grid = new Uint8Array(n);
   const rowUnk = new Int32Array(h).fill(w);
   const colUnk = new Int32Array(w).fill(h);
+  const rowFil = new Int32Array(h);
+  const colFil = new Int32Array(w);
+  const trail = new Int32Array(n + 4);
+  let trailTop = 0;
+  let remUnk = n;
 
+  const lineWeight = new Float64Array(h + w).fill(1.0);
   const inQ = new Uint8Array(h + w);
   const q = new Int32Array(h + w + 4);
+  const cap = q.length;
 
-  function propagate(
-    g: Uint8Array,
-    rU: Int32Array,
-    cU: Int32Array,
-    initLines: number[] | null
-  ): number {
+  function assign(idx: number, val: number): void {
+    const r = (idx / w) | 0;
+    const c = idx - r * w;
+    grid[idx] = val;
+    rowUnk[r]!--;
+    colUnk[c]!--;
+    if (val === FIL) {
+      rowFil[r]!++;
+      colFil[c]!++;
+    }
+    remUnk--;
+    trail[trailTop++] = idx;
+  }
+
+  function undo(mark: number): void {
+    while (trailTop > mark) {
+      const idx = trail[--trailTop]!;
+      const val = grid[idx]!;
+      const r = (idx / w) | 0;
+      const c = idx - r * w;
+      grid[idx] = UNK;
+      rowUnk[r]!++;
+      colUnk[c]!++;
+      if (val === FIL) {
+        rowFil[r]!--;
+        colFil[c]!--;
+      }
+      remUnk++;
+    }
+  }
+
+  function propagate(initLines: number[] | null): boolean {
     let head = 0;
     let tail = 0;
-    const cap = q.length;
     inQ.fill(0);
     if (initLines === null) {
       for (let r = 0; r < h; r++) {
@@ -216,25 +265,42 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
       }
     }
 
-    let totalGained = 0;
     while (head !== tail) {
-      const id = q[head]!;
+      // Pick queued line with smallest unknown count (MRV propagation)
+      let bestPos = head;
+      let bestU = 9999;
+      let p = head;
+      let steps = 0;
+      while (p !== tail && steps < 12) {
+        const lid = q[p]!;
+        const u = lid < h ? rowUnk[lid]! : colUnk[lid - h]!;
+        if (u < bestU) {
+          bestU = u;
+          bestPos = p;
+          if (u <= 2) break;
+        }
+        p = (p + 1) % cap;
+        steps++;
+      }
+      const id = q[bestPos]!;
+      q[bestPos] = q[head]!;
       head = (head + 1) % cap;
       inQ[id] = 0;
 
       if (id < h) {
         const r = id;
         const base = r * w;
-        for (let c = 0; c < w; c++) lineBuf[c] = g[base + c]!;
+        for (let c = 0; c < w; c++) lineBuf[c] = grid[base + c]!;
         const res = solveLine(lineBuf, w, rows[r]!);
-        if (res < 0) return -1;
+        if (res < 0) {
+          lineWeight[id]! += 1.0;
+          return false;
+        }
         if (res > 0) {
           for (let c = 0; c < w; c++) {
-            if (g[base + c] === UNK && outLine[c] !== UNK) {
-              g[base + c] = outLine[c]!;
-              rU[r]!--;
-              cU[c]!--;
-              totalGained++;
+            const idx = base + c;
+            if (grid[idx] === UNK && outLine[c] !== UNK) {
+              assign(idx, outLine[c]!);
               const cid = h + c;
               if (!inQ[cid]) {
                 q[tail] = cid;
@@ -246,17 +312,17 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
         }
       } else {
         const c = id - h;
-        for (let r = 0; r < h; r++) lineBuf[r] = g[r * w + c]!;
+        for (let r = 0; r < h; r++) lineBuf[r] = grid[r * w + c]!;
         const res = solveLine(lineBuf, h, cols[c]!);
-        if (res < 0) return -1;
+        if (res < 0) {
+          lineWeight[id]! += 1.0;
+          return false;
+        }
         if (res > 0) {
           for (let r = 0; r < h; r++) {
             const idx = r * w + c;
-            if (g[idx] === UNK && outLine[r] !== UNK) {
-              g[idx] = outLine[r]!;
-              rU[r]!--;
-              cU[c]!--;
-              totalGained++;
+            if (grid[idx] === UNK && outLine[r] !== UNK) {
+              assign(idx, outLine[r]!);
               if (!inQ[r]) {
                 q[tail] = r;
                 tail = (tail + 1) % cap;
@@ -267,188 +333,185 @@ function solvePuzzle(pz: Puzzle, maxWork: number): Uint8Array {
         }
       }
     }
-    return totalGained;
+    return true;
   }
 
   workCount = 0;
-  let solvedGrid: Uint8Array | null = null;
-  let bestGrid = new Uint8Array(grid);
-  let bestUnk = n;
+  if (!propagate(null)) return grid;
+  if (remUnk === 0) return grid;
 
-  function countUnk(rU: Int32Array): number {
-    let s = 0;
-    for (let r = 0; r < h; r++) s += rU[r]!;
-    return s;
+  let bestGrid = grid.slice();
+  let bestUnk = remUnk;
+  const rootMark = trailTop;
+
+  // Quick root probing: peel off forced cells without wasting time on multi-solution regions
+  {
+    let stale = 0;
+    while (remUnk > 0 && workCount < maxWork * 0.25 && stale < 25) {
+      let bestIdx = -1;
+      let bestPrio = -1e9;
+      for (let r = 0; r < h; r++) {
+        if (rowUnk[r] === 0) continue;
+        const base = r * w;
+        const ru = rowUnk[r]!;
+        for (let c = 0; c < w; c++) {
+          const idx = base + c;
+          if (grid[idx] !== UNK) continue;
+          const cu = colUnk[c]!;
+          let adj = 0;
+          if (r > 0 && grid[idx - w] !== UNK) adj++;
+          if (r + 1 < h && grid[idx + w] !== UNK) adj++;
+          if (c > 0 && grid[idx - 1] !== UNK) adj++;
+          if (c + 1 < w && grid[idx + 1] !== UNK) adj++;
+          const pr = (lineWeight[r]! + lineWeight[h + c]!) * 200 + adj * 40 - Math.min(ru, cu) * 8 - (ru + cu);
+          if (pr > bestPrio) {
+            bestPrio = pr;
+            bestIdx = idx;
+          }
+        }
+      }
+      if (bestIdx < 0) break;
+      const r = (bestIdx / w) | 0;
+      const c = bestIdx - r * w;
+
+      const m1 = trailTop;
+      assign(bestIdx, FIL);
+      const okF = propagate([r, h + c]);
+      if (okF && remUnk === 0) return grid;
+      undo(m1);
+
+      if (!okF) {
+        assign(bestIdx, EMP);
+        if (!propagate([r, h + c])) return bestGrid;
+        if (remUnk === 0) return grid;
+        stale = 0;
+        continue;
+      }
+
+      const m2 = trailTop;
+      assign(bestIdx, EMP);
+      const okE = propagate([r, h + c]);
+      if (okE && remUnk === 0) return grid;
+      undo(m2);
+
+      if (!okE) {
+        assign(bestIdx, FIL);
+        if (!propagate([r, h + c])) return bestGrid;
+        if (remUnk === 0) return grid;
+        stale = 0;
+        continue;
+      }
+
+      stale++;
+      // Slightly demote this cell's lines? No, just break if probing isn't yielding contradictions
+      break;
+    }
   }
 
-  function search(g: Uint8Array, rU: Int32Array, cU: Int32Array, depth: number): boolean {
-    if (workCount >= maxWork) return false;
-    let rem = countUnk(rU);
-    if (rem < bestUnk) {
-      bestUnk = rem;
-      bestGrid = g.slice();
-    }
-    if (rem === 0) {
-      solvedGrid = g;
-      return true;
-    }
+  if (remUnk < bestUnk) {
+    bestUnk = remUnk;
+    bestGrid = grid.slice();
+  }
 
-    // Probing loop (FP1): find forced moves & common deductions, or pick best branch cell
-    const probeOrder: number[] = [];
+  // Pick variable using dom/wdeg + frontier adjacency
+  function pickCell(): number {
+    let bestIdx = -1;
+    let bestScore = -1e18;
     for (let r = 0; r < h; r++) {
-      if (rU[r] === 0) continue;
+      const ru = rowUnk[r]!;
+      if (ru === 0) continue;
+      const rw = lineWeight[r]!;
       const base = r * w;
       for (let c = 0; c < w; c++) {
         const idx = base + c;
-        if (g[idx] !== UNK) continue;
-        // Prefer frontier cells (adjacent to solved cells) and low-unknown lines
+        if (grid[idx] !== UNK) continue;
+        const cu = colUnk[c]!;
+        const cw = lineWeight[h + c]!;
         let adj = 0;
-        if (r > 0 && g[idx - w] !== UNK) adj++;
-        if (r + 1 < h && g[idx + w] !== UNK) adj++;
-        if (c > 0 && g[idx - 1] !== UNK) adj++;
-        if (c + 1 < w && g[idx + 1] !== UNK) adj++;
-        const prio = adj * 1000 - Math.min(rU[r]!, cU[c]!) * 10 - (rU[r]! + cU[c]!);
-        probeOrder.push(prio * 10000 - idx);
-      }
-    }
-    probeOrder.sort((a, b) => b - a);
-
-    // Limit number of probes per node to keep work fast
-    const maxProbes = Math.min(probeOrder.length, depth === 0 ? 120 : 40);
-    let bestCell = -1;
-    let bestScore = -1;
-    let bestFirstVal = FIL;
-    let bestG1: Uint8Array | null = null;
-    let bestRU1: Int32Array | null = null;
-    let bestCU1: Int32Array | null = null;
-    let bestG2: Uint8Array | null = null;
-    let bestRU2: Int32Array | null = null;
-    let bestCU2: Int32Array | null = null;
-
-    for (let pi = 0; pi < maxProbes; pi++) {
-      if (workCount >= maxWork) return false;
-      const encoded = probeOrder[pi]!;
-      const idx = ((-encoded % 10000) + 10000) % 10000;
-      if (g[idx] !== UNK) continue;
-      const r = (idx / w) | 0;
-      const c = idx - r * w;
-
-      // Probe FIL
-      const gF = g.slice();
-      const rUF = rU.slice();
-      const cUF = cU.slice();
-      gF[idx] = FIL;
-      rUF[r]!--;
-      cUF[c]!--;
-      const gainF = propagate(gF, rUF, cUF, [r, h + c]);
-
-      if (gainF < 0) {
-        // Must be EMP
-        g[idx] = EMP;
-        rU[r]!--;
-        cU[c]!--;
-        if (propagate(g, rU, cU, [r, h + c]) < 0) return false;
-        return search(g, rU, cU, depth);
-      }
-      if (countUnk(rUF) === 0) {
-        solvedGrid = gF;
-        return true;
-      }
-
-      // Probe EMP
-      const gE = g.slice();
-      const rUE = rU.slice();
-      const cUE = cU.slice();
-      gE[idx] = EMP;
-      rUE[r]!--;
-      cUE[c]!--;
-      const gainE = propagate(gE, rUE, cUE, [r, h + c]);
-
-      if (gainE < 0) {
-        // Must be FIL -> we already have gF!
-        g.set(gF);
-        rU.set(rUF);
-        cU.set(cUF);
-        return search(g, rU, cU, depth);
-      }
-      if (countUnk(rUE) === 0) {
-        solvedGrid = gE;
-        return true;
-      }
-
-      // Intersection deductions: any cell deduced identically in both branches!
-      const dirty: number[] = [];
-      let common = 0;
-      for (let i = 0; i < n; i++) {
-        if (g[i] === UNK && gF[i] !== UNK && gF[i] === gE[i]) {
-          g[i] = gF[i]!;
-          const ir = (i / w) | 0;
-          const ic = i - ir * w;
-          rU[ir]!--;
-          cU[ic]!--;
-          dirty.push(ir, h + ic);
-          common++;
+        if (r > 0 && grid[idx - w] !== UNK) adj++;
+        if (r + 1 < h && grid[idx + w] !== UNK) adj++;
+        if (c > 0 && grid[idx - 1] !== UNK) adj++;
+        if (c + 1 < w && grid[idx + 1] !== UNK) adj++;
+        const score = (rw / ru + cw / cu) * 100 + adj * 4 - Math.min(ru, cu) * 0.5;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = idx;
         }
       }
-      if (common > 0) {
-        if (propagate(g, rU, cU, dirty) < 0) return false;
-        return search(g, rU, cU, depth);
-      }
-
-      const sc = (gainF + 1) * (gainE + 1) + gainF + gainE;
-      if (sc > bestScore) {
-        bestScore = sc;
-        bestCell = idx;
-        bestFirstVal = gainF >= gainE ? FIL : EMP;
-        bestG1 = gainF >= gainE ? gF : gE;
-        bestRU1 = gainF >= gainE ? rUF : rUE;
-        bestCU1 = gainF >= gainE ? cUF : cUE;
-        bestG2 = gainF >= gainE ? gE : gF;
-        bestRU2 = gainF >= gainE ? rUE : rUF;
-        bestCU2 = gainF >= gainE ? cUE : cUF;
-      }
     }
+    return bestIdx;
+  }
 
-    if (bestCell < 0) {
-      // Fallback: pick first unknown cell
-      for (let i = 0; i < n; i++) {
-        if (g[i] === UNK) {
-          bestCell = i;
-          break;
-        }
-      }
-      if (bestCell < 0) return false;
-      const r = (bestCell / w) | 0;
-      const c = bestCell - r * w;
-      for (const v of [FIL, EMP]) {
-        const gN = g.slice();
-        const rUN = rU.slice();
-        const cUN = cU.slice();
-        gN[bestCell] = v;
-        rUN[r]!--;
-        cUN[c]!--;
-        if (propagate(gN, rUN, cUN, [r, h + c]) >= 0 && search(gN, rUN, cUN, depth + 1)) {
-          return true;
-        }
-      }
-      return false;
+  let conflicts = 0;
+  let conflictLimit = 0;
+
+  function dfs(phaseFlip: number): boolean {
+    if (remUnk < bestUnk) {
+      bestUnk = remUnk;
+      bestGrid = grid.slice();
     }
+    if (remUnk === 0) return true;
+    if (workCount >= maxWork || conflicts >= conflictLimit) return false;
 
-    if (bestG1 && search(bestG1, bestRU1!, bestCU1!, depth + 1)) return true;
-    if (bestG2 && search(bestG2, bestRU2!, bestCU2!, depth + 1)) return true;
+    const idx = pickCell();
+    if (idx < 0) return false;
+    const r = (idx / w) | 0;
+    const c = idx - r * w;
+
+    // Value ordering: prefer FIL if remaining fill density >= 0.5
+    const rRemF = rowSum[r]! - rowFil[r]!;
+    const cRemF = colSum[c]! - colFil[c]!;
+    const dens = rRemF / rowUnk[r]! + cRemF / colUnk[c]!;
+    let v1 = dens >= 1.0 ? FIL : EMP;
+    if (phaseFlip) v1 = v1 === FIL ? EMP : FIL;
+    const v2 = v1 === FIL ? EMP : FIL;
+
+    const mark1 = trailTop;
+    assign(idx, v1);
+    if (propagate([r, h + c])) {
+      if (dfs(phaseFlip)) return true;
+    } else {
+      conflicts++;
+    }
+    undo(mark1);
+
+    if (workCount >= maxWork || conflicts >= conflictLimit) return false;
+
+    const mark2 = trailTop;
+    assign(idx, v2);
+    if (propagate([r, h + c])) {
+      if (dfs(phaseFlip)) return true;
+    } else {
+      conflicts++;
+    }
+    undo(mark2);
+
     return false;
   }
 
-  if (propagate(grid, rowUnk, colUnk, null) >= 0) {
-    search(grid, rowUnk, colUnk, 0);
+  // Luby restart loop
+  let restartIdx = 1;
+  const searchRoot = trailTop;
+  while (workCount < maxWork && remUnk > 0) {
+    conflicts = 0;
+    conflictLimit = luby(restartIdx) * 32;
+    const flip = restartIdx % 4 === 0 ? 1 : 0;
+    if (dfs(flip)) return grid;
+    undo(searchRoot);
+    // Gentle weight decay every few restarts
+    if (restartIdx % 4 === 0) {
+      for (let i = 0; i < h + w; i++) lineWeight[i] = 1.0 + (lineWeight[i]! - 1.0) * 0.85;
+    }
+    restartIdx++;
   }
-  return solvedGrid ?? bestGrid;
+
+  return remUnk === 0 ? grid : bestGrid;
 }
 
 const ids = readdirSync(INPUT_DIR).sort();
 for (const id of ids) {
   const pz = parsePuzzle(readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8'));
-  const sol = solvePuzzle(pz, 120000);
+  const sol = solvePuzzle(pz, 200000);
   const lines: string[] = [];
   for (let r = 0; r < pz.h; r++) {
     let s = '';
