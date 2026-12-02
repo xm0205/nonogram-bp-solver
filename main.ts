@@ -540,50 +540,38 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
   let bestRem = rem;
   const rootMark = trailTop;
 
-  const schedules = [
-    { damp: 0.65, initIt: 18, stepIt: 3, batchFrac: 0.015, seed: 0 },
-    { damp: 0.55, initIt: 16, stepIt: 3, batchFrac: 0.01, seed: 1 },
-    { damp: 0.72, initIt: 18, stepIt: 3, batchFrac: 0.008, seed: 2 },
-    { damp: 0.50, initIt: 14, stepIt: 2, batchFrac: 0.005, seed: 3 },
-    { damp: 0.68, initIt: 16, stepIt: 3, batchFrac: 0.012, seed: 4 },
-  ];
-
   const maxBpWork = 120000;
+  const damp = 0.65;
+  const msgR2C = new Float64Array(n).fill(0.5);
+  const msgC2R = new Float64Array(n).fill(0.5);
 
-  for (let si = 0; si < schedules.length && bpWork < maxBpWork; si++) {
-    undo(rootMark);
-    const { damp, initIt, stepIt, batchFrac, seed } = schedules[si]!;
-    const msgR2C = new Float64Array(n);
-    const msgC2R = new Float64Array(n);
-    if (seed === 0) {
-      msgR2C.fill(0.5);
-      msgC2R.fill(0.5);
-    } else {
-      let s = (seed * 2654435761) >>> 0;
-      for (let i = 0; i < n; i++) {
-        s = (Math.imul(s ^ (s >>> 15), 2246822519) + 3266489917) >>> 0;
-        const eps = ((s & 255) / 255.0 - 0.5) * 0.08;
-        msgR2C[i] = 0.5 + eps;
-        msgC2R[i] = 0.5 - eps;
-      }
+  if (!runBP(msgR2C, msgC2R, 18, damp)) return bestGrid;
+  if (rem === 0) return grid;
+
+  // Exact BP-guided backtracking over low-confidence forks!
+  interface Fork {
+    mark: number;
+    idx: number;
+    opp: number;
+    r2c: Float64Array;
+    c2r: Float64Array;
+  }
+  const forks: Fork[] = [];
+
+  for (let step = 0; step < 600 && bpWork < maxBpWork; step++) {
+    if (rem < bestRem) {
+      bestRem = rem;
+      bestGrid = grid.slice();
     }
-    if (!runBP(msgR2C, msgC2R, initIt, damp)) continue;
     if (rem === 0) return grid;
 
     let ok = true;
-    const roundMarks: number[] = [trailTop];
-    for (let round = 0; round < 350 && rem > 0 && bpWork < maxBpWork; round++) {
-      if (rem < bestRem) {
-        bestRem = rem;
-        bestGrid = grid.slice();
-      }
-      // Once down to <= 45 unknowns, finish cleanly with exact DFS!
-      if (rem <= 45) {
-        if (finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
-        ok = false;
-        break;
-      }
+    if (rem <= 45) {
+      if (finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
+      ok = false;
+    }
 
+    if (ok) {
       const cands: { i: number; conf: number; val: number }[] = [];
       for (let i = 0; i < n; i++) {
         if (grid[i] !== UNK) continue;
@@ -596,48 +584,70 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
         cands.push({ i, conf, val: p >= 0.5 ? FIL : EMP });
       }
       cands.sort((x, y) => y.conf - x.conf || x.i - y.i);
-      const targetFixes = Math.max(1, Math.min(cands.length, Math.floor(rem * batchFrac)));
-      roundMarks.push(trailTop);
-      let fixed = 0;
-      for (let j = 0; j < cands.length && fixed < targetFixes && rem > 0; j++) {
-        const { i, val } = cands[j]!;
-        if (grid[i] !== UNK) continue;
+
+      if (cands.length === 0) {
+        ok = false;
+      } else if (cands[0]!.conf < 0.995) {
+        // Genuine uncertain fork: save exact state and branch on 1 cell!
+        const { i, val } = cands[0]!;
+        const opp = val === FIL ? EMP : FIL;
+        forks.push({
+          mark: trailTop,
+          idx: i,
+          opp,
+          r2c: msgR2C.slice(),
+          c2r: msgC2R.slice(),
+        });
         const r = (i / w) | 0;
         const c = i - r * w;
-        const mk = trailTop;
         assign(i, val);
-        if (propagate([r, h + c])) {
-          fixed++;
-        } else {
-          undo(mk);
-          const opp = val === FIL ? EMP : FIL;
-          assign(i, opp);
-          if (!propagate([r, h + c])) {
-            ok = false;
-            break;
+        ok = propagate([r, h + c]) && (rem === 0 || runBP(msgR2C, msgC2R, 4, damp));
+      } else {
+        // High-confidence batch (>= 0.995): fix up to 1.5% of remaining cells
+        const targetFixes = Math.max(1, Math.min(cands.length, Math.floor(rem * 0.015)));
+        let fixed = 0;
+        for (let j = 0; j < cands.length && fixed < targetFixes && rem > 0; j++) {
+          const { i, conf, val } = cands[j]!;
+          if (conf < 0.995) break;
+          if (grid[i] !== UNK) continue;
+          const r = (i / w) | 0;
+          const c = i - r * w;
+          const mk = trailTop;
+          assign(i, val);
+          if (propagate([r, h + c])) {
+            fixed++;
+          } else {
+            undo(mk);
+            const opp = val === FIL ? EMP : FIL;
+            assign(i, opp);
+            if (!propagate([r, h + c])) {
+              ok = false;
+              break;
+            }
+            fixed++;
           }
-          fixed++;
+        }
+        if (ok && rem > 0) {
+          ok = runBP(msgR2C, msgC2R, 3, damp);
         }
       }
-      if (!ok || rem === 0) break;
-      if (rem <= 45) {
-        if (finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
-        ok = false;
-        break;
-      }
-      if (!runBP(msgR2C, msgC2R, stepIt, damp)) {
-        ok = false;
-        break;
-      }
     }
+
     if (ok && rem === 0) return grid;
-    // If we got close before failing, undo a few rounds and try DFS!
-    for (const back of [2, 5]) {
-      if (roundMarks.length > back) {
-        undo(roundMarks[roundMarks.length - 1 - back]!);
-        if (rem <= 120 && finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
-      }
+
+    // On contradiction, backtrack to the most recent uncertain fork and flip it!
+    while (!ok && forks.length > 0 && bpWork < maxBpWork) {
+      const fk = forks.pop()!;
+      undo(fk.mark);
+      msgR2C.set(fk.r2c);
+      msgC2R.set(fk.c2r);
+      const r = (fk.idx / w) | 0;
+      const c = fk.idx - r * w;
+      assign(fk.idx, fk.opp);
+      ok = propagate([r, h + c]) && (rem === 0 || runBP(msgR2C, msgC2R, 5, damp));
+      if (ok && rem === 0) return grid;
     }
+    if (!ok) break;
   }
 
   return rem === 0 ? grid : bestGrid;
