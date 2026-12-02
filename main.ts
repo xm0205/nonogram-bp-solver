@@ -489,44 +489,140 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
     return true;
   }
 
-  function finishDFS(msgR2C: Float64Array, msgC2R: Float64Array, limitWork: number): boolean {
-    if (rem === 0) return true;
-    if (hardWork >= limitWork) return false;
-    // Pick unknown cell with smallest min(rowUnk, colUnk) and highest BP confidence
-    let bestIdx = -1;
-    let bestScore = -1e18;
-    let bestVal = FIL;
-    for (let r = 0; r < h; r++) {
-      const ru = rowUnk[r]!;
-      if (ru === 0) continue;
-      const base = r * w;
-      for (let c = 0; c < w; c++) {
-        const idx = base + c;
-        if (grid[idx] !== UNK) continue;
-        const cu = colUnk[c]!;
-        const a = msgR2C[idx]!;
-        const b = msgC2R[idx]!;
-        const pf = a * b;
-        const pe = (1.0 - a) * (1.0 - b);
-        const p = pf / (pf + pe);
-        const conf = p >= 0.5 ? p : 1.0 - p;
-        const sc = conf * 40.0 - Math.min(ru, cu) * 3.0 - (ru + cu) * 0.2;
-        if (sc > bestScore) {
-          bestScore = sc;
-          bestIdx = idx;
-          bestVal = p >= 0.5 ? FIL : EMP;
+  function luby(k: number): number {
+    let m = 1;
+    while ((1 << m) - 1 < k) m++;
+    return k === (1 << m) - 1 ? 1 << (m - 1) : luby(k - (1 << (m - 1)) + 1);
+  }
+
+  function finishLubyDFS(msgR2C: Float64Array, msgC2R: Float64Array, maxHardAdd: number): boolean {
+    const startHard = hardWork;
+    const endHard = startHard + maxHardAdd;
+    const baseMark = trailTop;
+    const lw = new Float64Array(h + w).fill(1.0);
+    let conflicts = 0;
+    let confLim = 0;
+
+    function propW(initLines: number[]): boolean {
+      let head = 0;
+      let tail = 0;
+      inQ.fill(0);
+      for (let i = 0; i < initLines.length; i++) {
+        const id = initLines[i]!;
+        if (!inQ[id]) {
+          q[tail++] = id;
+          inQ[id] = 1;
         }
       }
+      while (head !== tail) {
+        const id = q[head]!;
+        head = (head + 1) % cap;
+        inQ[id] = 0;
+        if (id < h) {
+          const r = id;
+          const base = r * w;
+          for (let c = 0; c < w; c++) lineB[c] = grid[base + c]!;
+          const ch = hardLine(lineB, w, rows[r]!);
+          if (ch < 0) {
+            lw[id]! += 1.0;
+            return false;
+          }
+          if (ch > 0) {
+            for (let c = 0; c < w; c++) {
+              const idx = base + c;
+              if (grid[idx] === UNK && outHard[c] !== UNK) {
+                assign(idx, outHard[c]!);
+                if (!inQ[h + c]) {
+                  q[tail] = h + c;
+                  tail = (tail + 1) % cap;
+                  inQ[h + c] = 1;
+                }
+              }
+            }
+          }
+        } else {
+          const c = id - h;
+          for (let r = 0; r < h; r++) lineB[r] = grid[r * w + c]!;
+          const ch = hardLine(lineB, h, cols[c]!);
+          if (ch < 0) {
+            lw[id]! += 1.0;
+            return false;
+          }
+          if (ch > 0) {
+            for (let r = 0; r < h; r++) {
+              const idx = r * w + c;
+              if (grid[idx] === UNK && outHard[r] !== UNK) {
+                assign(idx, outHard[r]!);
+                if (!inQ[r]) {
+                  q[tail] = r;
+                  tail = (tail + 1) % cap;
+                  inQ[r] = 1;
+                }
+              }
+            }
+          }
+        }
+      }
+      return true;
     }
-    if (bestIdx < 0) return false;
-    const r = (bestIdx / w) | 0;
-    const c = bestIdx - r * w;
-    for (const v of [bestVal, bestVal === FIL ? EMP : FIL]) {
-      const mk = trailTop;
-      assign(bestIdx, v);
-      if (propagate([r, h + c]) && finishDFS(msgR2C, msgC2R, limitWork)) return true;
-      undo(mk);
-      if (hardWork >= limitWork) return false;
+
+    function dfs(flip: number): boolean {
+      if (rem === 0) return true;
+      if (hardWork >= endHard || conflicts >= confLim) return false;
+      let bestIdx = -1;
+      let bestScore = -1e18;
+      let bestVal = FIL;
+      for (let r = 0; r < h; r++) {
+        const ru = rowUnk[r]!;
+        if (ru === 0) continue;
+        const rw = lw[r]!;
+        const base = r * w;
+        for (let c = 0; c < w; c++) {
+          const idx = base + c;
+          if (grid[idx] !== UNK) continue;
+          const cu = colUnk[c]!;
+          const cw = lw[h + c]!;
+          const a = msgR2C[idx]!;
+          const b = msgC2R[idx]!;
+          const pf = a * b;
+          const pe = (1.0 - a) * (1.0 - b);
+          const p = pf / (pf + pe);
+          const conf = p >= 0.5 ? p : 1.0 - p;
+          const sc = (rw / ru + cw / cu) * 30.0 + conf * 10.0 - Math.min(ru, cu) * 1.5;
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestIdx = idx;
+            bestVal = p >= 0.5 ? FIL : EMP;
+          }
+        }
+      }
+      if (bestIdx < 0) return false;
+      const r = (bestIdx / w) | 0;
+      const c = bestIdx - r * w;
+      const v1 = flip ? (bestVal === FIL ? EMP : FIL) : bestVal;
+      const v2 = v1 === FIL ? EMP : FIL;
+      for (const v of [v1, v2]) {
+        const mk = trailTop;
+        assign(bestIdx, v);
+        if (propW([r, h + c])) {
+          if (dfs(flip)) return true;
+        } else {
+          conflicts++;
+        }
+        undo(mk);
+        if (hardWork >= endHard || conflicts >= confLim) return false;
+      }
+      return false;
+    }
+
+    let ri = 1;
+    while (hardWork < endHard) {
+      conflicts = 0;
+      confLim = luby(ri) * 32;
+      if (dfs(ri % 4 === 0 ? 1 : 0)) return true;
+      undo(baseMark);
+      if (conflicts < confLim && hardWork < endHard) return false; // Proven UNSAT!
+      ri++;
     }
     return false;
   }
@@ -540,38 +636,36 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
   let bestRem = rem;
   const rootMark = trailTop;
 
-  const maxBpWork = 120000;
-  const damp = 0.65;
-  const msgR2C = new Float64Array(n).fill(0.5);
-  const msgC2R = new Float64Array(n).fill(0.5);
+  const schedules = [
+    { damp: 0.65, initIt: 18, stepIt: 3, batchFrac: 0.015 },
+    { damp: 0.50, initIt: 14, stepIt: 2, batchFrac: 0.005 },
+    { damp: 0.78, initIt: 22, stepIt: 4, batchFrac: 0.01 },
+    { damp: 0.40, initIt: 12, stepIt: 2, batchFrac: 0.008 },
+  ];
 
-  if (!runBP(msgR2C, msgC2R, 18, damp)) return bestGrid;
-  if (rem === 0) return grid;
+  const maxBpWork = 100000;
 
-  // Exact BP-guided backtracking over low-confidence forks!
-  interface Fork {
-    mark: number;
-    idx: number;
-    opp: number;
-    r2c: Float64Array;
-    c2r: Float64Array;
-  }
-  const forks: Fork[] = [];
-
-  for (let step = 0; step < 600 && bpWork < maxBpWork; step++) {
-    if (rem < bestRem) {
-      bestRem = rem;
-      bestGrid = grid.slice();
-    }
+  for (let si = 0; si < schedules.length && bpWork < maxBpWork; si++) {
+    undo(rootMark);
+    const { damp, initIt, stepIt, batchFrac } = schedules[si]!;
+    const msgR2C = new Float64Array(n).fill(0.5);
+    const msgC2R = new Float64Array(n).fill(0.5);
+    if (!runBP(msgR2C, msgC2R, initIt, damp)) continue;
     if (rem === 0) return grid;
 
     let ok = true;
-    if (rem <= 45) {
-      if (finishDFS(msgR2C, msgC2R, hardWork + 25000)) return grid;
-      ok = false;
-    }
+    const roundMarks: number[] = [trailTop];
+    for (let round = 0; round < 350 && rem > 0 && bpWork < maxBpWork; round++) {
+      if (rem < bestRem) {
+        bestRem = rem;
+        bestGrid = grid.slice();
+      }
+      if (rem <= 280) {
+        if (finishLubyDFS(msgR2C, msgC2R, 45000)) return grid;
+        ok = false;
+        break;
+      }
 
-    if (ok) {
       const cands: { i: number; conf: number; val: number }[] = [];
       for (let i = 0; i < n; i++) {
         if (grid[i] !== UNK) continue;
@@ -584,70 +678,41 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
         cands.push({ i, conf, val: p >= 0.5 ? FIL : EMP });
       }
       cands.sort((x, y) => y.conf - x.conf || x.i - y.i);
-
-      if (cands.length === 0) {
-        ok = false;
-      } else if (cands[0]!.conf < 0.995) {
-        // Genuine uncertain fork: save exact state and branch on 1 cell!
-        const { i, val } = cands[0]!;
-        const opp = val === FIL ? EMP : FIL;
-        forks.push({
-          mark: trailTop,
-          idx: i,
-          opp,
-          r2c: msgR2C.slice(),
-          c2r: msgC2R.slice(),
-        });
+      const targetFixes = Math.max(1, Math.min(cands.length, Math.floor(rem * batchFrac)));
+      roundMarks.push(trailTop);
+      let fixed = 0;
+      for (let j = 0; j < cands.length && fixed < targetFixes && rem > 0; j++) {
+        const { i, val } = cands[j]!;
+        if (grid[i] !== UNK) continue;
         const r = (i / w) | 0;
         const c = i - r * w;
+        const mk = trailTop;
         assign(i, val);
-        ok = propagate([r, h + c]) && (rem === 0 || runBP(msgR2C, msgC2R, 4, damp));
-      } else {
-        // High-confidence batch (>= 0.995): fix up to 1.5% of remaining cells
-        const targetFixes = Math.max(1, Math.min(cands.length, Math.floor(rem * 0.015)));
-        let fixed = 0;
-        for (let j = 0; j < cands.length && fixed < targetFixes && rem > 0; j++) {
-          const { i, conf, val } = cands[j]!;
-          if (conf < 0.995) break;
-          if (grid[i] !== UNK) continue;
-          const r = (i / w) | 0;
-          const c = i - r * w;
-          const mk = trailTop;
-          assign(i, val);
-          if (propagate([r, h + c])) {
-            fixed++;
-          } else {
-            undo(mk);
-            const opp = val === FIL ? EMP : FIL;
-            assign(i, opp);
-            if (!propagate([r, h + c])) {
-              ok = false;
-              break;
-            }
-            fixed++;
+        if (propagate([r, h + c])) {
+          fixed++;
+        } else {
+          undo(mk);
+          const opp = val === FIL ? EMP : FIL;
+          assign(i, opp);
+          if (!propagate([r, h + c])) {
+            ok = false;
+            break;
           }
-        }
-        if (ok && rem > 0) {
-          ok = runBP(msgR2C, msgC2R, 3, damp);
+          fixed++;
         }
       }
+      if (!ok || rem === 0) break;
+      if (rem <= 280) {
+        if (finishLubyDFS(msgR2C, msgC2R, 45000)) return grid;
+        ok = false;
+        break;
+      }
+      if (!runBP(msgR2C, msgC2R, stepIt, damp)) {
+        ok = false;
+        break;
+      }
     }
-
     if (ok && rem === 0) return grid;
-
-    // On contradiction, backtrack to the most recent uncertain fork and flip it!
-    while (!ok && forks.length > 0 && bpWork < maxBpWork) {
-      const fk = forks.pop()!;
-      undo(fk.mark);
-      msgR2C.set(fk.r2c);
-      msgC2R.set(fk.c2r);
-      const r = (fk.idx / w) | 0;
-      const c = fk.idx - r * w;
-      assign(fk.idx, fk.opp);
-      ok = propagate([r, h + c]) && (rem === 0 || runBP(msgR2C, msgC2R, 5, damp));
-      if (ok && rem === 0) return grid;
-    }
-    if (!ok) break;
   }
 
   return rem === 0 ? grid : bestGrid;
