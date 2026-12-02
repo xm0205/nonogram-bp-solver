@@ -541,19 +541,32 @@ function solvePuzzle(pz: Puzzle): Uint8Array {
   const rootMark = trailTop;
 
   const schedules = [
-    { damp: 0.65, initIt: 18, stepIt: 3, batchFrac: 0.015 },
-    { damp: 0.50, initIt: 14, stepIt: 2, batchFrac: 0.005 },
-    { damp: 0.78, initIt: 22, stepIt: 4, batchFrac: 0.01 },
-    { damp: 0.35, initIt: 12, stepIt: 2, batchFrac: 0.02 },
+    { damp: 0.65, initIt: 18, stepIt: 3, batchFrac: 0.015, seed: 0 },
+    { damp: 0.55, initIt: 16, stepIt: 3, batchFrac: 0.01, seed: 1 },
+    { damp: 0.72, initIt: 18, stepIt: 3, batchFrac: 0.008, seed: 2 },
+    { damp: 0.50, initIt: 14, stepIt: 2, batchFrac: 0.005, seed: 3 },
+    { damp: 0.68, initIt: 16, stepIt: 3, batchFrac: 0.012, seed: 4 },
   ];
 
-  const maxBpWork = 60000;
+  const maxBpWork = 120000;
 
   for (let si = 0; si < schedules.length && bpWork < maxBpWork; si++) {
     undo(rootMark);
-    const { damp, initIt, stepIt, batchFrac } = schedules[si]!;
-    const msgR2C = new Float64Array(n).fill(0.5);
-    const msgC2R = new Float64Array(n).fill(0.5);
+    const { damp, initIt, stepIt, batchFrac, seed } = schedules[si]!;
+    const msgR2C = new Float64Array(n);
+    const msgC2R = new Float64Array(n);
+    if (seed === 0) {
+      msgR2C.fill(0.5);
+      msgC2R.fill(0.5);
+    } else {
+      let s = (seed * 2654435761) >>> 0;
+      for (let i = 0; i < n; i++) {
+        s = (Math.imul(s ^ (s >>> 15), 2246822519) + 3266489917) >>> 0;
+        const eps = ((s & 255) / 255.0 - 0.5) * 0.08;
+        msgR2C[i] = 0.5 + eps;
+        msgC2R[i] = 0.5 - eps;
+      }
+    }
     if (!runBP(msgR2C, msgC2R, initIt, damp)) continue;
     if (rem === 0) return grid;
 
